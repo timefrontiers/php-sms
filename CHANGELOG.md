@@ -1,5 +1,40 @@
 # Changelog
 
+## [1.2.0] - 2026-11-29
+
+Released after independent audit. Additive: default sends are unchanged.
+
+### Added
+
+- `store_content => false` on `send()`/`sendResult()`: the body is transported
+  to the provider but never persisted. It requires an `idempotency_key`.
+- Nullable `sms.content_withheld_at` column, `Sms::contentWithheldAt()`, and
+  `sql/migrations/1.2.0*.sql` (preflight, apply, verify, rollback).
+- `Sms::transportMessage()`, the body a driver must send.
+- `Driver\SupportsWithheldContent` marker interface. Both built-in drivers
+  implement it; withheld requests to any other driver are refused before a row
+  is written.
+- `Exception\WithheldContentDiagnostic`, the body-free throwable passed to the
+  logger during a withheld send.
+
+### Changed
+
+- Built-in drivers read `transportMessage()` instead of `message()`; for
+  stored-content sends the value is identical.
+- Withheld rows match replays without comparing the body, and never match a
+  stored-content row (or the reverse).
+- Request arrays and message parameters are marked `#[\SensitiveParameter]`,
+  so stack traces no longer show message bodies.
+- `timefrontiers/php-core` floor raised to `^1.1`. `^1.0` admitted 1.0.0,
+  which lacks the `Phone` class this package has used since 1.1.0; the
+  lowest-stable dependency set failed on it.
+
+### Security
+
+- OTP and other secret bodies can be sent without being stored in `sms`,
+  bound as SQL parameters, exposed on the entity, or written to logs through
+  exception messages, previous throwables or trace arguments.
+
 ## [1.1.0] - 2026-08-19
 
 Released after independent audit. The auditor re-verified every finding against

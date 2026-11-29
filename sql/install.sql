@@ -1,4 +1,4 @@
--- timefrontiers/php-sms — fresh v1.1 installation
+-- timefrontiers/php-sms — fresh v1.2 installation
 -- Replace/select the database before running this file. Application queries
 -- use the validated db_name supplied to Sms::configure().
 
@@ -29,6 +29,7 @@ CREATE TABLE `sms` (
   `reconciled_at`          TIMESTAMP(6) NULL DEFAULT NULL,
   `content_expires_at`     TIMESTAMP NULL DEFAULT NULL,
   `content_redacted_at`    TIMESTAMP(6) NULL DEFAULT NULL,
+  `content_withheld_at`    TIMESTAMP(6) NULL DEFAULT NULL,
   `_created`               TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   `_updated`               TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
   PRIMARY KEY (`id`),

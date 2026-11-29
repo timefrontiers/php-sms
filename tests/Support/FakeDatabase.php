@@ -24,6 +24,10 @@ final class FakeDatabase extends SQLDatabase
   private array $failPatterns = [];
   /** @var array{array<int, array<string, mixed>>, array<int, array<string, mixed>>}|null */
   private ?array $snapshot = null;
+  /** @var list<mixed>|null Bound parameters of the last withheld-content insert. */
+  public ?array $lastWithheldInsertParams = null;
+  /** @var list<array{string, list<mixed>}> Every executed statement and its parameters. */
+  public array $executed = [];
 
   public function __construct()
   {
@@ -50,6 +54,7 @@ final class FakeDatabase extends SQLDatabase
   public function execute(string $sql, array $params = []): bool
   {
     $this->resetStatement();
+    $this->executed[] = [$sql, $params];
     foreach ($this->failPatterns as $index => $fragment) {
       if (\str_contains($sql, $fragment)) {
         \array_splice($this->failPatterns, $index, 1);
@@ -75,6 +80,15 @@ final class FakeDatabase extends SQLDatabase
       return true;
     }
 
+    $withheld = false;
+    if (\str_starts_with($sql, 'INSERT INTO') && \str_contains($sql, '`.`sms`') && \str_contains($sql, '`content_withheld_at`')) {
+      // v1.2 withheld-content insert: the message is the SQL literal '', not a parameter.
+      [$code, $provider, $scope, $hash, $messageId, $direction, $user, $batch, $sender, $receiver, $pages, $encoding, $retentionDays] = $params;
+      $this->lastWithheldInsertParams = $params;
+      $params = [$code, $provider, $scope, $hash, $messageId, $direction, $user, $batch, $sender, $receiver, '', $pages, $encoding, $retentionDays];
+      $withheld = true;
+    }
+
     if (\str_starts_with($sql, 'INSERT INTO') && \str_contains($sql, '`.`sms`')) {
       [$code, $provider, $scope, $hash, $messageId, $direction, $user, $batch, $sender, $receiver, $message, $pages, $encoding, $retentionDays] = $params;
       foreach ($this->sms as $row) {
@@ -95,6 +109,9 @@ final class FakeDatabase extends SQLDatabase
         'content_redacted_at' => null,
         '_created' => '2026-08-13 00:00:00', '_updated' => '2026-08-13 00:00:00',
       ];
+      if ($withheld) {
+        $this->sms[$id]['content_withheld_at'] = '2026-08-13 00:00:00.000000';
+      }
       $this->lastInsertId = $id;
       $this->affected = 1;
       return true;

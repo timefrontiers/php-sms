@@ -10,6 +10,7 @@ use TimeFrontiers\Sms\Config\SmsConfig;
 use TimeFrontiers\Sms\Driver\AfricasTalkingDriver;
 use TimeFrontiers\Sms\Driver\SmsDriverInterface;
 use TimeFrontiers\Sms\Driver\SmsStatusLookupInterface;
+use TimeFrontiers\Sms\Driver\SupportsWithheldContent;
 use TimeFrontiers\Sms\Driver\TwilioDriver;
 use TimeFrontiers\Sms\Dto\ParsedDeliveryReport;
 use TimeFrontiers\Sms\Dto\ProviderSendResult;
@@ -20,6 +21,7 @@ use TimeFrontiers\Sms\Exception\ProviderConfigurationException;
 use TimeFrontiers\Sms\Exception\ProviderOutcomeUnknownException;
 use TimeFrontiers\Sms\Exception\ProviderRejectedException;
 use TimeFrontiers\Sms\Exception\SendValidationException;
+use TimeFrontiers\Sms\Exception\WithheldContentDiagnostic;
 use TimeFrontiers\Sms\Result\DeliveryReportResult;
 use TimeFrontiers\Sms\Result\BackfillReport;
 use TimeFrontiers\Sms\Result\PurgeReport;
@@ -31,6 +33,9 @@ final class SmsService
 {
   /** @var array<string, SmsDriverInterface> */
   private array $drivers = [];
+
+  /** True while a withheld-content send is in progress. */
+  private bool $redactDiagnostics = false;
 
   public function __construct(
     private readonly SQLDatabase $connection,
@@ -52,8 +57,28 @@ final class SmsService
     return $this->config;
   }
 
+  /**
+   * Pass `store_content => false`, with a stable `idempotency_key`, to send a
+   * body that is transported but never persisted (for example an OTP).
+   *
+   * @param array<string, mixed> $data
+   */
+  public function send(#[\SensitiveParameter] array $data, ?string $driverOverride = null): SendResult
+  {
+    // Redact diagnostics for any request that is not plainly stored-content,
+    // including one whose store_content value then fails validation. Save and
+    // restore, so a nested send (for example from a logger) cannot clear it.
+    $previous = $this->redactDiagnostics;
+    $this->redactDiagnostics = $previous || (isset($data['store_content']) && $data['store_content'] !== true);
+    try {
+      return $this->dispatch($data, $driverOverride);
+    } finally {
+      $this->redactDiagnostics = $previous;
+    }
+  }
+
   /** @param array<string, mixed> $data */
-  public function send(array $data, ?string $driverOverride = null): SendResult
+  private function dispatch(#[\SensitiveParameter] array $data, ?string $driverOverride): SendResult
   {
     if ($this->connection->inTransaction()) {
       return $this->errorResult(
@@ -68,7 +93,7 @@ final class SmsService
     } catch (SendValidationException $exception) {
       return new SendResult(SendResult::VALIDATION_FAILED, errors: $exception->errors());
     } catch (\Throwable $exception) {
-      $this->config->log(ErrorCode::VALIDATION_FAILED, $exception);
+      $this->log(ErrorCode::VALIDATION_FAILED, $exception);
       return $this->errorResult(SendResult::VALIDATION_FAILED, ErrorCode::VALIDATION_FAILED, 'SMS input could not be validated.');
     }
 
@@ -77,8 +102,18 @@ final class SmsService
       $driver = $this->driver($provider);
       $sender = $this->resolveSender($provider, $request->requestedSender);
     } catch (\Throwable $exception) {
-      $this->config->log(ErrorCode::CONFIGURATION_INVALID, $exception);
+      $this->log(ErrorCode::CONFIGURATION_INVALID, $exception);
       return $this->errorResult(SendResult::REJECTED, ErrorCode::CONFIGURATION_INVALID, 'SMS provider configuration is invalid.');
+    }
+
+    if (!$request->storeContent && !$driver instanceof SupportsWithheldContent) {
+      // Fail closed before any row is written: a driver that reads message()
+      // would otherwise send an empty body.
+      return $this->errorResult(
+        SendResult::REJECTED,
+        ErrorCode::CONFIGURATION_INVALID,
+        'The resolved SMS driver does not support withheld message content.',
+      );
     }
 
     $pending = $this->createOrReplay($request, $provider, $sender);
@@ -90,6 +125,11 @@ final class SmsService
     }
 
     $sms = $pending['sms'];
+    if (!$request->storeContent && $sms->contentWithheldAt() === null) {
+      // requestMatches() never binds a withheld request to a stored-content
+      // row; refuse rather than dispatch if that invariant is ever broken.
+      return $this->errorResult(SendResult::INFRASTRUCTURE_FAILED, ErrorCode::PERSISTENCE_FAILED, 'The pending SMS does not record withheld content.', $sms);
+    }
     $claim = $this->claimForDispatch($sms);
     if ($claim === 'failed') {
       return $this->errorResult(SendResult::INFRASTRUCTURE_FAILED, ErrorCode::PERSISTENCE_FAILED, 'SMS dispatch could not be claimed because the database operation failed.', $sms);
@@ -108,19 +148,30 @@ final class SmsService
     }
 
     try {
-      $providerResult = $driver->send($sms);
+      if ($request->storeContent) {
+        $providerResult = $driver->send($sms);
+      } else {
+        // The body exists only for this one driver call and is dropped as
+        // soon as the call returns or throws.
+        $sms->withTransportMessage($request->transportMessage());
+        try {
+          $providerResult = $driver->send($sms);
+        } finally {
+          $sms->withoutTransportMessage();
+        }
+      }
       $this->assertProviderResult($providerResult, $provider);
     } catch (ProviderRejectedException $exception) {
-      $this->config->log($exception->providerCode, $exception, ['provider' => $provider]);
+      $this->log($exception->providerCode, $exception, ['provider' => $provider]);
       return $this->finishFailure($sms, $exception->providerCode);
     } catch (ProviderOutcomeUnknownException $exception) {
-      $this->config->log($exception->providerCode, $exception, ['provider' => $provider]);
+      $this->log($exception->providerCode, $exception, ['provider' => $provider]);
       return $this->finishUnknown($sms, $exception->providerCode);
     } catch (ProviderConfigurationException $exception) {
-      $this->config->log(ErrorCode::CONFIGURATION_INVALID, $exception, ['provider' => $provider]);
+      $this->log(ErrorCode::CONFIGURATION_INVALID, $exception, ['provider' => $provider]);
       return $this->finishFailure($sms, 'provider_configuration_invalid');
     } catch (\Throwable $exception) {
-      $this->config->log(ErrorCode::OUTCOME_UNKNOWN, $exception, ['provider' => $provider]);
+      $this->log(ErrorCode::OUTCOME_UNKNOWN, $exception, ['provider' => $provider]);
       return $this->finishUnknown($sms, 'provider_contract_unknown');
     }
 
@@ -378,23 +429,45 @@ final class SmsService
   {
     for ($attempt = 0; $attempt < 5; ++$attempt) {
       $code = Sms::CODE_PREFIX . \str_pad((string) \random_int(0, 999999999999), 12, '0', STR_PAD_LEFT);
-      $sql = "INSERT INTO {$this->table()} (`code`, `status`, `provider`, `idempotency_scope`, `idempotency_key_hash`, `version`, `message_id`, `direction`, `user`, `batch`, `sender`, `receiver`, `message`, `_message_pages`, `message_encoding`, `fees`, `content_expires_at`) VALUES (?, 'pending', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, '0.00000000', CURRENT_TIMESTAMP(6) + INTERVAL ? DAY)";
-      $result = $this->connection->execute($sql, [
-        $code,
-        $provider,
-        $request->idempotencyScope,
-        $request->idempotencyKeyHash,
-        $request->messageId,
-        $request->direction,
-        $request->user,
-        $request->batch,
-        $sender,
-        $request->receiver,
-        $request->message,
-        $request->messageSegments,
-        $request->messageEncoding,
-        $this->config->contentRetentionDays,
-      ]);
+      if ($request->storeContent) {
+        $sql = "INSERT INTO {$this->table()} (`code`, `status`, `provider`, `idempotency_scope`, `idempotency_key_hash`, `version`, `message_id`, `direction`, `user`, `batch`, `sender`, `receiver`, `message`, `_message_pages`, `message_encoding`, `fees`, `content_expires_at`) VALUES (?, 'pending', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, '0.00000000', CURRENT_TIMESTAMP(6) + INTERVAL ? DAY)";
+        $result = $this->connection->execute($sql, [
+          $code,
+          $provider,
+          $request->idempotencyScope,
+          $request->idempotencyKeyHash,
+          $request->messageId,
+          $request->direction,
+          $request->user,
+          $request->batch,
+          $sender,
+          $request->receiver,
+          $request->message,
+          $request->messageSegments,
+          $request->messageEncoding,
+          $this->config->contentRetentionDays,
+        ]);
+      } else {
+        // Withheld content: the body is never a bound parameter. The row
+        // records an empty message and when content was withheld; retention
+        // still applies to the receiver.
+        $sql = "INSERT INTO {$this->table()} (`code`, `status`, `provider`, `idempotency_scope`, `idempotency_key_hash`, `version`, `message_id`, `direction`, `user`, `batch`, `sender`, `receiver`, `message`, `_message_pages`, `message_encoding`, `fees`, `content_expires_at`, `content_withheld_at`) VALUES (?, 'pending', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, '', ?, ?, '0.00000000', CURRENT_TIMESTAMP(6) + INTERVAL ? DAY, CURRENT_TIMESTAMP(6))";
+        $result = $this->connection->execute($sql, [
+          $code,
+          $provider,
+          $request->idempotencyScope,
+          $request->idempotencyKeyHash,
+          $request->messageId,
+          $request->direction,
+          $request->user,
+          $request->batch,
+          $sender,
+          $request->receiver,
+          $request->messageSegments,
+          $request->messageEncoding,
+          $this->config->contentRetentionDays,
+        ]);
+      }
 
       if ($result !== false) {
         $sms = $this->findById((int) $this->connection->insertId());
@@ -671,10 +744,17 @@ final class SmsService
   /** @param array<string, mixed> $row */
   private function requestMatches(array $row, SendRequest $request, string $provider, string $sender): bool
   {
+    $contentWasWithheld = ($row['content_withheld_at'] ?? null) !== null;
+    if ($contentWasWithheld === $request->storeContent) {
+      // A withheld row binds only a withheld request, and a stored-content
+      // row only a stored-content request.
+      return false;
+    }
     $contentWasRedacted = ($row['content_redacted_at'] ?? null) !== null;
     return (string) ($row['provider'] ?? '') === $provider
       && ($contentWasRedacted || (string) ($row['receiver'] ?? '') === $request->receiver)
-      && ($contentWasRedacted || (string) ($row['message'] ?? '') === $request->message)
+      // A withheld row has no body to compare; its key names one logical message.
+      && ($contentWasWithheld || $contentWasRedacted || (string) ($row['message'] ?? '') === $request->message)
       && (string) ($row['sender'] ?? '') === $sender
       && (string) ($row['user'] ?? '') === $request->user
       && (($row['batch'] ?? null) === $request->batch)
@@ -730,7 +810,7 @@ final class SmsService
       $driver = $config['driver'];
     } elseif (\is_array($config)) {
       $config['logger'] ??= function (string $code, \Throwable $exception, array $context = []): void {
-        $this->config->log($code, $exception, $context);
+        $this->log($code, $exception, $context);
       };
       $driver = match ($name) {
         'twilio' => new TwilioDriver($config),
@@ -752,6 +832,22 @@ final class SmsService
     if ($result->provider !== $provider) {
       throw new ProviderOutcomeUnknownException('provider_identity_mismatch');
     }
+  }
+
+  /**
+   * Log through the configured logger. During a withheld-content send the
+   * original throwable, whose message, previous chain or trace arguments may
+   * hold the body, is replaced by a body-free stand-in.
+   *
+   * @param array<string, scalar|null> $context
+   */
+  private function log(string $code, \Throwable $exception, array $context = []): void
+  {
+    if ($this->redactDiagnostics) {
+      $exception = WithheldContentDiagnostic::from($code, $exception);
+      $context['content_withheld'] = true;
+    }
+    $this->config->log($code, $exception, $context);
   }
 
   private function table(): string

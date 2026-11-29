@@ -4,14 +4,11 @@ Multi-provider SMS dispatch for PHP 8.5 with durable idempotency, explicit
 database connections, authenticated delivery webhooks, exact fee storage, and
 automatic continent-based provider routing.
 
-This worktree contains the unreleased v1.1 upgrade. It must complete the
-independent audit described in `AUDIT.md` before it is tagged or published.
-
 ## Requirements
 
 - PHP 8.5 with `mbstring`
 - MySQL 8.0+ or MariaDB 10.4+
-- SQL Database 1.1.1+, DatabaseObject 1.1, and Validator 1.1
+- PHP Core 1.1+, SQL Database 1.1.1+, DatabaseObject 1.1, and Validator 1.1
 - Twilio SDK 8.x and AfricasTalking SDK 3.x
 
 ## Installation and schema
@@ -20,8 +17,8 @@ independent audit described in `AUDIT.md` before it is tagged or published.
 composer require timefrontiers/php-sms
 ```
 
-Fresh installations use `sql/install.sql`. Existing 1.0 installations must
-follow `UPGRADING.md` and run the staged files under `sql/migrations/`.
+Fresh installations use `sql/install.sql`. Existing 1.0 and 1.1 installations
+must follow `UPGRADING.md` and run the staged files under `sql/migrations/`.
 
 ## Configuration
 
@@ -94,9 +91,9 @@ use TimeFrontiers\Sms\Sms;
 
 $result = Sms::sendResult([
     'receiver' => '+1 202 555 0170',
-    'message' => 'Your verification code is 123456',
-    'idempotency_key' => 'otp:user-828000000000001:challenge-42',
-    'idempotency_scope' => 'auth',
+    'message' => 'Your order 1042 has shipped.',
+    'idempotency_key' => 'order:1042:shipped',
+    'idempotency_scope' => 'orders',
 ]);
 
 switch ($result->outcome) {
@@ -129,6 +126,54 @@ When no key is supplied, the compatibility API generates a one-use random key.
 That prevents internal double-dispatch but cannot deduplicate a later caller
 retry, so production OTP and notification flows should always supply a stable
 key.
+
+### Withheld content (OTP and other secrets)
+
+By default the body is stored in `sms.message` before it is sent, and stays
+there until the retention purge (or forever when `content_retention_days` is
+null). For a body that must never be persisted, such as a one-time code, pass
+`store_content => false`:
+
+```php
+$result = Sms::sendResult([
+    'receiver' => '+1 202 555 0170',
+    'message' => 'Your verification code is 482915',
+    'idempotency_key' => 'otp:challenge-42:issue-1',
+    'idempotency_scope' => 'auth',
+    'store_content' => false,
+]);
+```
+
+- `idempotency_key` is required; without it the request is
+  `validation_failed` and no row is written.
+- The body is validated, segmented and encoded as usual, then handed to the
+  driver for that one call only. It is never a SQL parameter, a stored column,
+  an entity property, provider metadata or part of an error.
+- The row records `message = ''` and `content_withheld_at`. Receiver,
+  sender, fees, reference and status are stored as usual, and the retention
+  purge still redacts the receiver. `Sms::message()` returns `''`.
+- Replays match on provider, receiver (unless redacted), sender, owner, batch,
+  parent and direction, but not the body, because none is stored. **Use each
+  withheld key for exactly one logical message.** A retry with the same key
+  and a different body replays the first outcome; it does not send the new
+  body. A withheld key never matches a stored-content row, or the reverse
+  (`SMS_IDEMPOTENCY_CONFLICT`).
+- Only drivers implementing `SupportsWithheldContent` may send withheld
+  content. Both built-in drivers do. Any other driver is refused with
+  `rejected` and `SMS_CONFIGURATION_INVALID` before a row is written.
+- While a withheld send runs, the configured logger receives a
+  `WithheldContentDiagnostic` instead of the original throwable. It names the
+  original classes and code, with no message, previous throwable or trace.
+  Its context includes `content_withheld => true`.
+- Nothing can resend a withheld row from the database. `sms-recover` reports
+  stale `dispatching` and `unknown` withheld rows for manual reconciliation,
+  as for any row. A row left `pending` (inserted, never claimed) is completed
+  only by a same-key retry from the caller, which carries the body again.
+
+Providers keep their own message logs; configure provider-side retention
+separately. Withheld content requires the `content_withheld_at` column
+(`sql/migrations/1.2.0.sql`); on an unmigrated 1.1 schema, withheld requests
+fail with `infrastructure_failed` and stored-content sends keep working.
 
 The state machine is:
 
@@ -304,6 +349,13 @@ Register either the driver object or `['driver' => $driver, ...sender policy]`.
 Return `ProviderRejectedException` only for a definite rejection. Throw
 `ProviderOutcomeUnknownException` whenever provider acceptance cannot be ruled
 out.
+
+Read the body with `$sms->transportMessage()`. It equals `$sms->message()` for
+stored-content sends and carries the transient body for withheld sends. To
+accept `store_content => false`, also implement
+`\TimeFrontiers\Sms\Driver\SupportsWithheldContent`, and never copy the body
+into a result, metadata, log call or exception, including as a previous
+exception.
 
 ## Development checks
 

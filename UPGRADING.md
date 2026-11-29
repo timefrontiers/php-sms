@@ -1,3 +1,30 @@
+# Upgrading from 1.1.x to 1.2
+
+`1.2.0` was released on 2026-11-29 after independent audit. It is additive:
+code that does not pass `store_content` behaves exactly as in 1.1.
+
+1. Require PHP Core 1.1+ (already resolved by every working 1.1 install,
+   because 1.1 needs its `Phone` class).
+2. Deploy the 1.2 code. Stored-content sends keep working on the unmigrated
+   1.1 schema.
+3. Pause withheld sends (none exist yet on a fresh upgrade), back up `sms`,
+   then run `sql/migrations/1.2.0-preflight.sql`. Its first result set must
+   be empty.
+4. Run `sql/migrations/1.2.0.sql`. It adds one nullable column,
+   `content_withheld_at`, and may be rerun.
+5. Run `sql/migrations/1.2.0-verify.sql`. Every count must be zero.
+6. Only then send with `store_content => false`, always with a stable
+   `idempotency_key` used for one logical message.
+
+Custom drivers: read `$sms->transportMessage()` instead of `$sms->message()`.
+Implement `SupportsWithheldContent` only when the driver never copies the body
+into results, metadata, logs or exceptions.
+
+Rollback: an application rollback to 1.1 does not need a schema change. Read
+`sql/migrations/1.2.0-rollback.sql` first. Reconcile `pending` withheld rows
+before deploying 1.1 code. Run its guarded `DROP COLUMN` only to restore the
+exact 1.1.0 table shape.
+
 # Upgrading from 1.0.x to 1.1
 
 `1.1.0` was released on 2026-08-19 after the independent audit recorded in

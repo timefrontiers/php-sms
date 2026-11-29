@@ -14,7 +14,7 @@ use TimeFrontiers\Sms\Exception\ProviderRejectedException;
 use TimeFrontiers\Sms\Money\Decimal;
 use TimeFrontiers\Sms\Sms;
 
-final class AfricasTalkingDriver implements SmsDriverInterface
+final class AfricasTalkingDriver implements SmsDriverInterface, SupportsWithheldContent
 {
   private const PROVIDER = 'africastalking';
   /** @var \Closure(array{to: string, message: string, from: string|null}): object */
@@ -46,11 +46,13 @@ final class AfricasTalkingDriver implements SmsDriverInterface
     try {
       $result = ($this->sendMessage)([
         'to' => $sms->receiver(),
-        'message' => $sms->message(),
+        'message' => $sms->transportMessage(),
         'from' => $sms->sender() === '' ? null : $sms->sender(),
       ]);
     } catch (\Throwable $exception) {
-      throw new ProviderOutcomeUnknownException('africastalking_transport_unknown', $exception);
+      // The SDK exception and its trace can carry the request payload; a
+      // withheld-content send must not chain it.
+      throw new ProviderOutcomeUnknownException('africastalking_transport_unknown', $sms->contentWithheldAt() === null ? $exception : null);
     }
 
     $result = \json_decode(\json_encode($result, JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR);

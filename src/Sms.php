@@ -49,7 +49,7 @@ class Sms
     'message_id', 'direction', 'user', 'batch', 'sender', 'receiver', 'message',
     '_message_pages', 'message_encoding', 'fees_currency', 'fees', 'reference', 'meta',
     'last_error_code', 'dispatch_started_at', 'provider_accepted_at', 'reconciled_at',
-    'content_expires_at', 'content_redacted_at', '_created', '_updated',
+    'content_expires_at', 'content_redacted_at', 'content_withheld_at', '_created', '_updated',
   ];
 
   protected ?int $id = null;
@@ -78,11 +78,23 @@ class Sms
   protected ?string $reconciled_at = null;
   protected ?string $content_expires_at = null;
   protected ?string $content_redacted_at = null;
+  protected ?string $content_withheld_at = null;
   protected string $_created = '';
   protected string $_updated = '';
 
   private static ?SmsConfig $config = null;
   private static ?SmsService $service = null;
+
+  /**
+   * Transient bodies for withheld-content sends, keyed by entity. The map is
+   * static, so a body is never an instance property: it cannot be saved,
+   * hydrated, exported, serialized, cast to an array, or dumped with the
+   * entity. Each reader is removed when the driver call ends, and the weak
+   * key drops it with the entity in any case.
+   *
+   * @var \WeakMap<Sms, \Closure(): string>|null
+   */
+  private static ?\WeakMap $_transport_messages = null;
 
   /** @var array<string, list<array{int, int, string, string, int}>> */
   private static array $_last_errors = [];
@@ -124,7 +136,7 @@ class Sms
   }
 
   /** @param array<string, mixed> $data */
-  public static function sendResult(array $data, ?string $driver = null): SendResult
+  public static function sendResult(#[\SensitiveParameter] array $data, ?string $driver = null): SendResult
   {
     self::$_last_errors = [];
     $result = self::service()->send($data, $driver);
@@ -143,14 +155,14 @@ class Sms
    * @param array<string, mixed> $data
    * @return static|false
    */
-  public static function send(array $data, ?string $driver = null): static|false
+  public static function send(#[\SensitiveParameter] array $data, ?string $driver = null): static|false
   {
     $result = self::sendResult($data, $driver);
     return $result->succeeded() && $result->sms instanceof static ? $result->sms : false;
   }
 
   /** @param array<string, mixed> $data */
-  public static function sendAndWait(array $data, ?string $driver = null): static|false
+  public static function sendAndWait(#[\SensitiveParameter] array $data, ?string $driver = null): static|false
   {
     return self::send($data, $driver);
   }
@@ -337,6 +349,40 @@ class Sms
   public function reconciledAt(): ?string { return $this->reconciled_at; }
   public function contentExpiresAt(): ?string { return $this->content_expires_at; }
   public function contentRedactedAt(): ?string { return $this->content_redacted_at; }
+  public function contentWithheldAt(): ?string { return $this->content_withheld_at; }
+
+  /**
+   * The body a driver must send. During a withheld-content dispatch this is
+   * the transient body attached by SmsService; otherwise it is the stored
+   * message, byte-identical to message().
+   */
+  public function transportMessage(): string
+  {
+    $reader = self::$_transport_messages[$this] ?? null;
+    return $reader === null ? $this->message : $reader();
+  }
+
+  /**
+   * @internal Called only by SmsService around a withheld-content driver call.
+   */
+  public function withTransportMessage(#[\SensitiveParameter] string $message): void
+  {
+    if ($this->content_withheld_at === null) {
+      throw new \LogicException('A transport message may be attached only to a withheld-content SMS.');
+    }
+    self::$_transport_messages ??= new \WeakMap();
+    self::$_transport_messages[$this] = static fn(): string => $message;
+  }
+
+  /**
+   * @internal Called only by SmsService once the driver call returns or throws.
+   */
+  public function withoutTransportMessage(): void
+  {
+    if (self::$_transport_messages !== null) {
+      unset(self::$_transport_messages[$this]);
+    }
+  }
 
   /** @return array<array-key, mixed>|null */
   public function meta(): ?array

@@ -14,7 +14,7 @@ use TimeFrontiers\Sms\Sms;
 use Twilio\Rest\Client;
 use Twilio\Security\RequestValidator;
 
-final class TwilioDriver implements SmsDriverInterface
+final class TwilioDriver implements SmsDriverInterface, SupportsWithheldContent
 {
   private const PROVIDER = 'twilio';
   /** @var \Closure(string, array{from: string, body: string}): object */
@@ -49,10 +49,12 @@ final class TwilioDriver implements SmsDriverInterface
     try {
       $message = ($this->sendMessage)(
         $sms->receiver(),
-        ['from' => $sms->sender(), 'body' => $sms->message()]
+        ['from' => $sms->sender(), 'body' => $sms->transportMessage()]
       );
     } catch (\Throwable $exception) {
-      throw new ProviderOutcomeUnknownException('twilio_transport_unknown', $exception);
+      // The SDK exception and its trace can carry the request payload; a
+      // withheld-content send must not chain it.
+      throw new ProviderOutcomeUnknownException('twilio_transport_unknown', $sms->contentWithheldAt() === null ? $exception : null);
     }
 
     $reference = $message->sid ?? null;

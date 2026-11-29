@@ -9,7 +9,7 @@ final class SegmentCounter
   private const GSM_DEFAULT = "@£\$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
   private const GSM_EXTENSION = "^{}\\[~]|€\f";
 
-  public function count(string $message): SegmentCount
+  public function count(#[\SensitiveParameter] string $message): SegmentCount
   {
     $message = \str_replace(["\r\n", "\r"], "\n", $message);
     if (!\mb_check_encoding($message, 'UTF-8')) {
@@ -57,7 +57,7 @@ final class SegmentCounter
   }
 
   /** @return list<string> */
-  private function characters(string $value): array
+  private function characters(#[\SensitiveParameter] string $value): array
   {
     if ($value === '') {
       return [];
@@ -69,7 +69,7 @@ final class SegmentCounter
     return $characters;
   }
 
-  private function ucs2Segments(string $message, int $units): int
+  private function ucs2Segments(#[\SensitiveParameter] string $message, int $units): int
   {
     if ($units <= 70) {
       return 1;
