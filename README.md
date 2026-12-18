@@ -24,12 +24,15 @@ must follow `UPGRADING.md` and run the staged files under `sql/migrations/`.
 
 Call `Sms::configure()` exactly once during bootstrap. Pass the application’s
 resolved SQL Database facade; sends retain this connection and an immutable
-configuration snapshot.
+configuration snapshot. Set `TWILIO_FROM_NUMBER` to the SMS-capable number
+configured for your Twilio account.
 
 ```php
 use TimeFrontiers\SQLDatabase;
 use TimeFrontiers\Sms\Dto\WebhookRequest;
 use TimeFrontiers\Sms\Sms;
+
+$twilioSender = getenv('TWILIO_FROM_NUMBER');
 
 /** @var SQLDatabase $database */
 Sms::configure([
@@ -52,8 +55,8 @@ Sms::configure([
         'twilio' => [
             'sid' => getenv('TWILIO_ACCOUNT_SID'),
             'token' => getenv('TWILIO_AUTH_TOKEN'),
-            'default_sender' => '+15005550006',
-            'allowed_senders' => ['+15005550006', 'MyApp'],
+            'default_sender' => $twilioSender,
+            'allowed_senders' => [$twilioSender, 'MyApp'],
             'webhook_url' => 'https://api.example.com/webhooks/sms/twilio',
         ],
         'africastalking' => [
@@ -83,14 +86,16 @@ credentials are never included in provider errors or database metadata.
 
 ## Sending
 
-The typed result API preserves ambiguous attempts:
+Set `SMS_EXAMPLE_RECIPIENT` to a test number you control in E.164 format
+before running either send example. The typed result API preserves ambiguous
+attempts:
 
 ```php
 use TimeFrontiers\Sms\Result\SendResult;
 use TimeFrontiers\Sms\Sms;
 
 $result = Sms::sendResult([
-    'receiver' => '+1 202 555 0170',
+    'receiver' => getenv('SMS_EXAMPLE_RECIPIENT'),
     'message' => 'Your order 1042 has shipped.',
     'idempotency_key' => 'order:1042:shipped',
     'idempotency_scope' => 'orders',
@@ -136,7 +141,7 @@ null). For a body that must never be persisted, such as a one-time code, pass
 
 ```php
 $result = Sms::sendResult([
-    'receiver' => '+1 202 555 0170',
+    'receiver' => getenv('SMS_EXAMPLE_RECIPIENT'),
     'message' => 'Your verification code is 482915',
     'idempotency_key' => 'otp:challenge-42:issue-1',
     'idempotency_scope' => 'auth',
