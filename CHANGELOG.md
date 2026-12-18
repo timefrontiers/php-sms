@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.2.1] - 2026-12-19
+
+- Read example sender and recipient numbers from environment variables.
+- Use reserved fictitious recipient numbers in automated tests.
+
 ## [1.2.0] - 2026-11-29
 
 Released after independent audit. Additive: default sends are unchanged.
